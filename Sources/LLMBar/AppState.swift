@@ -1,7 +1,7 @@
 import Foundation
 import Combine
 
-enum ServerState {
+enum ServerState: Equatable {
     case stopped
     case starting
     case running
@@ -16,8 +16,18 @@ final class AppState: ObservableObject {
 
     @Published var ollamaModels: [ModelEntry] = []
     @Published var ollamaAppState: ServerState = .stopped
+    /// False when Ollama.app is up but its API didn't answer the last listing.
+    @Published var ollamaAnswering = true
+    /// Launching an app returns before the process shows up; until then "starting" must not read as stopped.
+    private var ollamaStartDeadline: Date? = nil
 
     @Published var hfModels: [ModelEntry] = []
+
+    /// Bumped by every start and stop, so a probe that began before the action can't overwrite it.
+    private var lcpEpoch = 0
+    /// True from the click until llama-server is spawned; there is no pid to probe yet.
+    private var lcpLaunching = false
+    private var inFlight: Set<String> = []
 
     @Published var lanes: [LaneEntry] = []
     @Published var laneStatus: [String: LaneStatus] = [:]
@@ -44,27 +54,75 @@ final class AppState: ObservableObject {
 
     private var pollTimer: Timer?
 
+    /// Everything here touches the disk or the network, so it all runs off the main thread, each
+    /// source on its own: a slow Ollama can't hold up the llama-server status.
     func refresh() {
-        let lcp = fetchLcpModels()
-        let running = lcpServerRunning()
-        self.lcpModels = lcp
-        if running {
-            self.lcpState = .running
-        } else if case .starting = self.lcpState {
-            // leave "starting" alone — a background health check flips it
-        } else {
-            self.lcpState = .stopped
+        refreshLcp()
+        refreshOllama()
+        offMain("hf", fetchHfCacheModels) { [weak self] in self?.set(\.hfModels, $0) }
+        offMain("lanes", { (parseLanes(), loadLaneStatus()) }) { [weak self] lanes, doc in
+            guard let self else { return }
+            self.set(\.lanes, lanes)
+            if let doc {
+                self.set(\.laneStatus, doc.lanes)
+                self.set(\.laneProbedAt, doc.probed_at)
+            }
         }
+    }
 
-        self.ollamaModels = LLMBar_ollamaModelsIfRunning()
-        self.ollamaAppState = ollamaAppRunning() ? .running : .stopped
+    /// The Refresh button: also re-measures cached sizes and clears an old llama-server error.
+    func refreshNow() {
+        DirectorySizeCache.shared.clear()
+        if case .error = lcpState { lcpState = .stopped }
+        refresh()
+    }
 
-        self.hfModels = fetchHfCacheModels()
+    /// Runs `work` in the background and `apply` on the main actor. A source still busy from the
+    /// last tick is skipped, so slow work never piles up.
+    private func offMain<T>(_ key: String, _ work: @escaping () -> T, _ apply: @escaping @MainActor (T) -> Void) {
+        guard inFlight.insert(key).inserted else { return }
+        DispatchQueue.global(qos: .userInitiated).async {
+            let result = work()
+            DispatchQueue.main.async {
+                self.inFlight.remove(key)
+                apply(result)
+            }
+        }
+    }
 
-        self.lanes = parseLanes()
-        if let doc = loadLaneStatus() {
-            self.laneStatus = doc.lanes
-            self.laneProbedAt = doc.probed_at
+    /// Publishes only real changes, so an idle popover isn't redrawn every tick.
+    private func set<V: Equatable>(_ key: ReferenceWritableKeyPath<AppState, V>, _ value: V) {
+        if self[keyPath: key] != value { self[keyPath: key] = value }
+    }
+
+    private func refreshLcp() {
+        let epoch = lcpEpoch
+        offMain("lcp", { (fetchLcpModels(), probeLcp()) }) { [weak self] models, probe in
+            guard let self else { return }
+            self.set(\.lcpModels, models)
+            guard epoch == self.lcpEpoch, !self.lcpLaunching else { return }
+            self.set(\.lcpState, nextLcpState(self.lcpState, probe.phase, exitReason: lcpExitReason))
+            self.set(\.lcpActiveModelPath, probe.modelPath.map { live in
+                // The same file can be named through a symlinked models folder.
+                let real = (live as NSString).resolvingSymlinksInPath
+                return models.first { ($0.path as NSString?)?.resolvingSymlinksInPath == real }?.path ?? live
+            })
+        }
+    }
+
+    private func refreshOllama() {
+        guard ollamaAppRunning() else {
+            set(\.ollamaModels, [])
+            if case .starting = ollamaAppState, let deadline = ollamaStartDeadline, Date() < deadline { return }
+            set(\.ollamaAppState, .stopped)
+            return
+        }
+        ollamaStartDeadline = nil
+        set(\.ollamaAppState, .running)
+        offMain("ollama", fetchOllamaModels) { [weak self] models in
+            guard let self, self.ollamaAppState == .running else { return }
+            self.set(\.ollamaAnswering, models != nil)
+            if let models { self.set(\.ollamaModels, models) }
         }
     }
 
@@ -180,35 +238,45 @@ final class AppState: ObservableObject {
     }
 
     func startLcp(_ model: ModelEntry) {
-        guard let path = model.path else { return }
+        guard let path = model.path, !lcpLaunching else { return }
+        lcpEpoch += 1
+        lcpLaunching = true
         lcpState = .starting
         lcpActiveModelPath = path
+        let bytes = model.sizeBytes
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let result = startLcpServer(modelPath: path)
+            let result = startLcpServer(modelPath: path, modelBytes: bytes)
             DispatchQueue.main.async {
                 guard let self else { return }
+                self.lcpLaunching = false
                 switch result {
                 case .started, .alreadyRunning:
-                    self.lcpState = .running
+                    self.refreshLcp()   // the probe says when it is ready, and which model is really live
                 case .binaryMissing:
-                    self.lcpState = .error("llama-server not found at \(LCP_SERVER_PATH)")
+                    self.failLcpStart("llama-server not found at \(LCP_SERVER_PATH)")
                 case .insufficientMemory(let availableGB, let neededGB):
-                    self.lcpState = .error(String(format: "needs ~%.1fGB free, only %.1fGB available", neededGB, availableGB))
-                    self.lcpActiveModelPath = nil
+                    self.failLcpStart(String(format: "needs ~%.1f GB free, only %.1f GB available", neededGB, availableGB))
                 case .failed(let msg):
-                    self.lcpState = .error(msg)
+                    self.failLcpStart(msg)
                 }
             }
         }
     }
 
+    private func failLcpStart(_ message: String) {
+        lcpState = .error(message)
+        lcpActiveModelPath = nil
+    }
+
     func stopLcp() {
+        lcpEpoch += 1
         stopLcpServer()
         lcpState = .stopped
         lcpActiveModelPath = nil
     }
 
     func startOllama() {
+        ollamaStartDeadline = Date().addingTimeInterval(20)
         ollamaAppState = .starting
         startOllamaApp()
     }
@@ -217,12 +285,4 @@ final class AppState: ObservableObject {
         stopOllamaApp()
         ollamaAppState = .stopped
     }
-}
-
-// Ollama's /api/tags 1.5s-timeout probe is a bit much to run every 1.5s poll
-// tick when the app isn't even running — skip the network round trip if the
-// app process itself isn't up.
-private func LLMBar_ollamaModelsIfRunning() -> [ModelEntry] {
-    guard ollamaAppRunning() else { return [] }
-    return fetchOllamaModels()
 }

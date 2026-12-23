@@ -52,14 +52,14 @@ func availableMemoryBytes() -> Int64 {
 // on top — 1.15x is a conservative pad, not a precise model.
 private let MEMORY_SAFETY_FACTOR = 1.15
 
-func startLcpServer(modelPath: String) -> LcpStartResult {
+/// `modelBytes` is the whole model: for a split GGUF, all shards, not just the one at `modelPath`.
+func startLcpServer(modelPath: String, modelBytes: Int64) -> LcpStartResult {
     if lcpServerRunning() { return .alreadyRunning }
 
     guard FileManager.default.isExecutableFile(atPath: LCP_SERVER_PATH) else {
         return .binaryMissing
     }
 
-    let modelBytes = fileSize(modelPath)
     let available = availableMemoryBytes()
     let needed = Int64(Double(modelBytes) * MEMORY_SAFETY_FACTOR)
     if modelBytes > 0 && available > 0 && available < needed {
@@ -94,7 +94,6 @@ func startLcpServer(modelPath: String) -> LcpStartResult {
         // is running. Let the kernel degrade gracefully instead.
         "--cache-type-k", "q8_0",
         "--cache-type-v", "q8_0",
-        "--log-disable",
     ]
 
     FileManager.default.createFile(atPath: LCP_LOG_PATH, contents: nil)

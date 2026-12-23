@@ -311,7 +311,6 @@ struct WTRow: View {
         .contentShape(Rectangle())
         .onTapGesture { onSelect(row.worktree) }
         .contextMenu { WTRowMenu(row: row) }
-        .help(row.worktree)
     }
 
     private var dot: Color {

@@ -27,7 +27,7 @@ struct LaneEntry: Identifiable, Hashable {
     let group: String
 }
 
-struct LaneStatus: Decodable {
+struct LaneStatus: Decodable, Equatable {
     let id: String
     let status: String      // ok | auth | balance | ratelimit | down | nokey | error
     let http: Int
