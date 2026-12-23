@@ -23,6 +23,24 @@ final class AppState: ObservableObject {
 
     @Published var hfModels: [ModelEntry] = []
 
+    // The Ready screen's own facts; the list itself is derived from these plus the sections below.
+    @Published var ollamaLoaded: [OllamaLoaded] = []
+    @Published var ollamaCapabilities: [String: [String]] = [:]
+    /// Rounded to half a GB, so normal memory jitter doesn't redraw the popover every tick.
+    @Published var availableMemory: Int64 = 0
+    @Published var speeds: [String: SpeedResult] = SpeedStore.load()
+    @Published var speedTesting: String? = nil
+    @Published var speedError: String? = nil
+
+    var readyList: ReadyList {
+        buildReady(ReadyInput(
+            lcpModels: lcpModels, lcpState: lcpState, lcpActivePath: lcpActiveModelPath,
+            ollamaModels: ollamaModels, ollamaLoaded: ollamaLoaded, ollamaCapabilities: ollamaCapabilities,
+            available: availableMemory, speeds: speeds,
+            lanes: lanes.filter { AppSettings.shared.shows(group: $0.group) }, laneStatus: laneStatus,
+            probedAt: laneProbedAt.flatMap { ISO8601DateFormatter().date(from: $0) }))
+    }
+
     /// Bumped by every start and stop, so a probe that began before the action can't overwrite it.
     private var lcpEpoch = 0
     /// True from the click until llama-server is spawned; there is no pid to probe yet.
@@ -59,6 +77,10 @@ final class AppState: ObservableObject {
     func refresh() {
         refreshLcp()
         refreshOllama()
+        offMain("memory", availableMemoryBytes) { [weak self] in
+            // Down, never up: the list must not promise memory that isn't there.
+            self?.set(\.availableMemory, $0 / 500_000_000 * 500_000_000)
+        }
         offMain("hf", fetchHfCacheModels) { [weak self] in self?.set(\.hfModels, $0) }
         offMain("lanes", { (parseLanes(), loadLaneStatus()) }) { [weak self] lanes, doc in
             guard let self else { return }
@@ -113,6 +135,7 @@ final class AppState: ObservableObject {
     private func refreshOllama() {
         guard ollamaAppRunning() else {
             set(\.ollamaModels, [])
+            set(\.ollamaLoaded, [])
             if case .starting = ollamaAppState, let deadline = ollamaStartDeadline, Date() < deadline { return }
             set(\.ollamaAppState, .stopped)
             return
@@ -123,6 +146,55 @@ final class AppState: ObservableObject {
             guard let self, self.ollamaAppState == .running else { return }
             self.set(\.ollamaAnswering, models != nil)
             if let models { self.set(\.ollamaModels, models) }
+            if models != nil { self.refreshOllamaDetails() }
+        }
+    }
+
+    /// What Ollama has loaded, and what each of its models can do (asked once per model).
+    private func refreshOllamaDetails() {
+        let unknown = ollamaModels.filter { !$0.isCloud && ollamaCapabilities[$0.name] == nil }.map(\.name)
+        offMain("ollamaDetails", {
+            (fetchOllamaLoaded(), unknown.reduce(into: [String: [String]]()) { $0[$1] = fetchOllamaCapabilities($1) })
+        }) { [weak self] loaded, capabilities in
+            guard let self else { return }
+            self.set(\.ollamaLoaded, loaded)
+            if !capabilities.isEmpty { self.ollamaCapabilities.merge(capabilities) { $1 } }
+        }
+    }
+
+    func testSpeed(_ pick: LocalPick) {
+        guard speedTesting == nil else { return }
+        speedTesting = pick.id
+        speedError = nil
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            // Ollama loads the model for the test, so look at memory again at the last moment.
+            let available = availableMemoryBytes()
+            let fits = pick.fit == .loaded || available >= memoryNeeded(pick.model.sizeBytes)
+            let speed = fits ? measureSpeed(pick.source, pick.model) : nil
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.speedTesting = nil
+                if let speed {
+                    self.speeds[pick.id] = SpeedResult(tokensPerSecond: speed, at: Date())
+                    SpeedStore.save(self.speeds)
+                } else {
+                    self.speedError = fits ? "Speed test of \(pick.model.name) got no usable answer"
+                                           : "\(pick.model.name) no longer fits in free memory"
+                }
+                self.refresh()
+            }
+        }
+    }
+
+    func unload(_ pick: LocalPick) {
+        switch pick.source {
+        case .lcp: stopLcp()
+        case .ollama:
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                unloadOllamaModel(pick.model.name)
+                DispatchQueue.main.async { self?.refresh() }
+            }
+        case .hf: break
         }
     }
 

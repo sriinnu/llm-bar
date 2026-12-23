@@ -32,9 +32,21 @@ Menu bar only, no Dock icon. Turn on **Launch at login** in Settings → General
 
 Requires macOS 14 or later.
 
-## The three tabs
+## The four tabs
 
-Open the popover and switch with the segmented control or **⌘1 / ⌘2 / ⌘3**.
+Open the popover and switch with the segmented control or **⌘1** to **⌘4**.
+
+### Ready
+
+What can I code with right now? One list of the models that can drive Claude Code, built from things
+that were checked, not assumed.
+
+- **On this Mac**: each llama.cpp and Ollama model as loaded, fits, tight fit, or how much more free memory it needs. Models without tool calling, such as embedding models, are left out when Ollama reports it.
+- **Speed**: the gauge button writes 96 tokens and keeps the tokens per second on the row. A llama.cpp model has to be loaded first.
+- **Cloud**: lanes that answered the last check, with the time they took. **Key works** means only the key was tested, through another lane or a model listing, not that model. Checks older than 36 hours don't count.
+- **Not ready**: everything else, with the reason.
+
+The terminal button opens Claude Code on that model. The stop button unloads a local one.
 
 ### Lanes
 
