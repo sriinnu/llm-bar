@@ -137,6 +137,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     func popoverDidClose(_ notification: Notification) {
         if let m = outsideClickMonitor { NSEvent.removeMonitor(m); outsideClickMonitor = nil }
         state.stopPolling()
+        ExpansionTip.shared.hide()
         updateStatusIcon()
     }
 }
@@ -154,6 +155,13 @@ MainActor.assumeIsolated {
     }
     if let i = argv.firstIndex(of: "--snapshot-worktrees"), argv.count > i + 2 {
         exit(snapshotWorktrees(input: argv[i + 1], output: argv[i + 2], options: Array(argv.dropFirst(i + 3))))
+    }
+    if let i = argv.firstIndex(of: "--snapshot-models"), argv.count > i + 1 {
+        _ = NSApplication.shared
+        let state = AppState()
+        state.refresh()
+        RunLoop.current.run(until: Date().addingTimeInterval(3))
+        exit(snapshotModels(state: state, output: argv[i + 1], dark: argv.contains("dark")))
     }
     let app = NSApplication.shared
     let delegate = AppDelegate()

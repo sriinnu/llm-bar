@@ -35,6 +35,7 @@ let package = Package(
             ],
             path: "Sources/LLMBar",
             resources: [.copy("Resources")]
-        )
+        ),
+        .testTarget(name: "LLMBarTests", dependencies: ["LLMBar"], path: "Tests/LLMBarTests"),
     ]
 )

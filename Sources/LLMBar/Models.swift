@@ -21,7 +21,7 @@ let byteFormatter: ByteCountFormatter = {
     return f
 }()
 
-struct ModelEntry: Identifiable {
+struct ModelEntry: Identifiable, Equatable {
     var id: String { name }
     let name: String
     let sizeBytes: Int64
@@ -51,7 +51,8 @@ func isProcessAlive(_ pid: Int32) -> Bool {
 func lcpServerPid() -> Int32? {
     guard let pidStr = try? String(contentsOfFile: LCP_PIDFILE, encoding: .utf8),
           let pid = Int32(pidStr.trimmingCharacters(in: .whitespacesAndNewlines)),
-          isProcessAlive(pid) else {
+          isProcessAlive(pid),
+          isLlamaServer(processArguments(pid), serverPath: LCP_SERVER_PATH) else {
         return nil
     }
     return pid
@@ -63,54 +64,47 @@ func lcpServerRunning() -> Bool {
 
 let shardRegex = try! NSRegularExpression(pattern: #"^(.+)-(\d{5})-of-(\d{5})\.gguf$"#)
 
-func fetchLcpModels() -> [ModelEntry] {
-    guard let files = try? FileManager.default.contentsOfDirectory(atPath: LCP_MODELS_DIR) else {
-        return []
-    }
-    let ggufFiles = files.filter { $0.hasSuffix(".gguf") }.sorted()
-
-    var shardGroups: [String: [String]] = [:]
+/// GGUF files grouped into startable models. Vision projectors (mmproj) are companions of a
+/// model, not models: llama-server can't run one alone.
+func groupGgufs(_ files: [String]) -> (singles: [String], shards: [String: [String]]) {
+    var shards: [String: [String]] = [:]
     var singles: [String] = []
-
-    for f in ggufFiles {
+    for f in files.sorted() where f.hasSuffix(".gguf") && !f.lowercased().contains("mmproj") {
         let range = NSRange(f.startIndex..<f.endIndex, in: f)
         if let m = shardRegex.firstMatch(in: f, range: range),
            let prefixRange = Range(m.range(at: 1), in: f),
            let totalRange = Range(m.range(at: 3), in: f) {
-            let key = "\(f[prefixRange])|\(f[totalRange])"
-            shardGroups[key, default: []].append(f)
+            shards["\(f[prefixRange])|\(f[totalRange])", default: []].append(f)
         } else {
             singles.append(f)
         }
     }
+    return (singles, shards)
+}
 
-    var entries: [ModelEntry] = []
+func fetchLcpModels() -> [ModelEntry] {
+    let dir = LCP_MODELS_DIR   // once: resolving it can read the shell config
+    guard let files = try? FileManager.default.contentsOfDirectory(atPath: dir) else { return [] }
+    // Follow symlinks: a linked model costs its real size in memory, not the link's few bytes.
+    func size(_ f: String) -> Int64 { fileSize(((dir + "/" + f) as NSString).resolvingSymlinksInPath) }
 
-    for f in singles {
-        let path = LCP_MODELS_DIR + "/" + f
-        entries.append(ModelEntry(name: f, sizeBytes: fileSize(path), path: path, isCloud: false))
-    }
-
-    for (key, shardFiles) in shardGroups {
-        let prefix = String(key.split(separator: "|")[0])
-        let total = shardFiles.count
-        let size = shardFiles.reduce(Int64(0)) { $0 + fileSize(LCP_MODELS_DIR + "/" + $1) }
-        let sortedShards = shardFiles.sorted()
-        let firstShardPath = LCP_MODELS_DIR + "/" + (sortedShards.first ?? "")
+    let (singles, shards) = groupGgufs(files)
+    var entries = singles.map { ModelEntry(name: $0, sizeBytes: size($0), path: dir + "/" + $0, isCloud: false) }
+    for (key, parts) in shards {
         entries.append(ModelEntry(
-            name: "\(prefix).gguf (\(total) shards)",
-            sizeBytes: size,
-            path: firstShardPath,
+            name: "\(key.split(separator: "|")[0]).gguf (\(parts.count) shards)",
+            sizeBytes: parts.reduce(Int64(0)) { $0 + size($1) },
+            path: dir + "/" + parts[0],   // parts are sorted, so this is shard 1
             isCloud: false
         ))
     }
-
     return entries.sorted { $0.name < $1.name }
 }
 
 // MARK: - Ollama
 
-func fetchOllamaModels() -> [ModelEntry] {
+/// nil when Ollama didn't answer, which is not the same as having no models.
+func fetchOllamaModels() -> [ModelEntry]? {
     var request = URLRequest(url: OLLAMA_TAGS_URL)
     request.timeoutInterval = 1.5
 
@@ -136,22 +130,8 @@ func fetchOllamaModels() -> [ModelEntry] {
     task.resume()
     _ = semaphore.wait(timeout: .now() + 2.0)
 
-    if !reached { return [] }
+    if !reached { return nil }
     return result.sorted { $0.name < $1.name }
-}
-
-func ollamaReachable() -> Bool {
-    var request = URLRequest(url: OLLAMA_TAGS_URL)
-    request.timeoutInterval = 1.0
-    let semaphore = DispatchSemaphore(value: 0)
-    var ok = false
-    let task = URLSession.shared.dataTask(with: request) { _, response, _ in
-        ok = (response as? HTTPURLResponse)?.statusCode == 200
-        semaphore.signal()
-    }
-    task.resume()
-    _ = semaphore.wait(timeout: .now() + 1.5)
-    return ok
 }
 
 // MARK: - Hugging Face cache
@@ -164,6 +144,6 @@ func fetchHfCacheModels() -> [ModelEntry] {
     return repoDirs.map { d in
         let path = HF_CACHE_DIR + "/" + d
         let name = d.replacingOccurrences(of: "models--", with: "").replacingOccurrences(of: "--", with: "/")
-        return ModelEntry(name: name, sizeBytes: directorySize(path), path: path, isCloud: false)
+        return ModelEntry(name: name, sizeBytes: DirectorySizeCache.shared.size(path), path: path, isCloud: false)
     }.sorted { $0.name < $1.name }
 }

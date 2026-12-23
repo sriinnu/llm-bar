@@ -22,8 +22,11 @@ struct ContentView: View {
     var onQuit: () -> Void
 
     enum Tab: String, CaseIterable { case lanes, models, worktrees }
+    /// Snapshot only: show this tab without touching the saved one.
+    var forcedTab: Tab? = nil
 
     private var tab: Tab {
+        if let forcedTab { return forcedTab }
         let t = Tab(rawValue: settings.lastTab) ?? .worktrees
         return (t == .worktrees && !settings.showWorktrees) ? .lanes : t
     }
@@ -85,7 +88,7 @@ struct ContentView: View {
                 .font(.footnote)
                 .foregroundStyle(.secondary)
             Spacer()
-            Button(action: { state.refresh() }) {
+            Button(action: { state.refreshNow() }) {
                 Image(systemName: "arrow.clockwise")
             }
             .buttonStyle(.borderless)
@@ -194,6 +197,7 @@ struct ContentView: View {
                     ModelRow(model: model, source: .lcp,
                              isActive: state.lcpActiveModelPath == model.path && isRunningOrStarting(state.lcpState),
                              canStart: model.path != nil,
+                             serverBusy: isRunningOrStarting(state.lcpState),
                              onStart: { state.startLcp(model) },
                              onReveal: { revealInFinder(model.path) })
                 }
@@ -206,8 +210,10 @@ struct ContentView: View {
             AppControlRow(state: state.ollamaAppState, label: "Ollama.app",
                           onStart: { state.startOllama() }, onStop: { state.stopOllama() })
                 .padding(.horizontal, 16).padding(.vertical, 4)
-            if !ollamaAppRunning() {
+            if state.ollamaAppState != .running {
                 EmptyRow(text: "Not running — start it to see models")
+            } else if !state.ollamaAnswering {
+                EmptyRow(text: "Not answering at \(OLLAMA_HOST)")
             } else if state.ollamaModels.isEmpty {
                 EmptyRow(text: "No Ollama models")
             } else {
@@ -415,6 +421,7 @@ private struct ModelRow: View {
     let source: ModelSource
     let isActive: Bool
     let canStart: Bool
+    var serverBusy = false   // one llama-server at a time
     let onStart: () -> Void
     let onReveal: () -> Void
 
@@ -446,8 +453,8 @@ private struct ModelRow: View {
                     Image(systemName: isActive ? "waveform" : "play.fill").font(.footnote)
                 }
                 .buttonStyle(.borderless)
-                .disabled(isActive)
-                .help(isActive ? "Running" : "Start llama-server with this model")
+                .disabled(isActive || serverBusy)
+                .help(isActive ? "Active in llama-server" : serverBusy ? "Stop the current model first" : "Start llama-server with this model")
             }
         }
         .contentShape(Rectangle())
@@ -498,18 +505,20 @@ private struct ServerControlRow: View {
         HStack(spacing: 6) {
             StatusDot(color: color)
             Text(statusText).font(.subheadline).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
             Spacer()
-            if case .running = state {
+            if state == .running || state == .starting {
                 Button(action: onStop) { Image(systemName: "stop.fill").font(.footnote) }
                     .buttonStyle(.borderless)
-                    .help("Stop server")
+                    .help(state == .running ? "Stop server" : "Cancel loading")
             }
         }
     }
     private var statusText: String {
         switch state {
         case .stopped: return "stopped"
-        case .starting: return "starting…"
+        case .starting: return "loading model…"
         case .running: return runningLabel
         case .error(let msg): return "error: \(msg)"
         }
@@ -676,4 +685,24 @@ struct FooterIcon: View {
         .help(help)
         .accessibilityLabel(help)
     }
+}
+
+/// Dev aid: `LLMBar --snapshot-models out.png [dark]` renders the Models tab from live data and exits.
+@MainActor
+func snapshotModels(state: AppState, output: String, dark: Bool) -> Int32 {
+    let updater = SPUStandardUpdaterController(startingUpdater: false, updaterDelegate: nil, userDriverDelegate: nil)
+    var view = ContentView(state: state, updaterController: updater, onQuit: {})
+    view.forcedTab = .models
+    let host = NSHostingView(rootView: view.environment(\.colorScheme, dark ? .dark : .light))
+    host.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+    host.frame = NSRect(x: 0, y: 0, width: 380, height: 640)
+    let w = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+    w.contentView = host
+    host.layoutSubtreeIfNeeded()
+    RunLoop.current.run(until: Date().addingTimeInterval(0.6))
+    guard let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { return 3 }
+    host.cacheDisplay(in: host.bounds, to: rep)
+    guard let png = rep.representation(using: .png, properties: [:]) else { return 3 }
+    do { try png.write(to: URL(fileURLWithPath: output)) } catch { return 4 }
+    return 0
 }
