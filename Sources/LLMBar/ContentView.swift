@@ -28,9 +28,18 @@ struct ContentView: View {
     private var tab: Tab {
         if let forcedTab { return forcedTab }
         let t = Tab(rawValue: settings.lastTab) ?? .ready
-        return (t == .worktrees && !settings.showWorktrees) ? .lanes : t
+        return tabs.contains(t) ? t : .ready
     }
-    private var tabs: [Tab] { settings.showWorktrees ? Tab.allCases : [.ready, .lanes, .models] }
+    /// Only tabs with something behind them: no launchers means no Lanes, no agent skill no Worktrees.
+    private var tabs: [Tab] {
+        Tab.allCases.filter {
+            switch $0 {
+            case .ready, .models: return true
+            case .lanes: return !state.lanes.isEmpty
+            case .worktrees: return settings.showWorktrees && state.worktreesAvailable
+            }
+        }
+    }
 
     var body: some View {
         let theme = Theme.of(settings.theme)
@@ -180,7 +189,7 @@ struct ContentView: View {
                     LaneRow(lane: lane, status: state.laneStatus[lane.name],
                             showPricing: settings.showPricing && !settings.compact,
                             showDescription: !settings.compact,
-                            onLaunch: { launchLane(lane.name) })
+                            onLaunch: { launchLane(lane) })
                 }
             }
         }
@@ -200,7 +209,8 @@ struct ContentView: View {
                              canStart: model.path != nil,
                              serverBusy: isRunningOrStarting(state.lcpState),
                              onStart: { state.startLcp(model) },
-                             onReveal: { revealInFinder(model.path) })
+                             onReveal: { revealInFinder(model.path) },
+                             onOpen: { state.openLocal(model, source: .lcp) })
                 }
             }
         }
@@ -220,7 +230,8 @@ struct ContentView: View {
             } else {
                 Rows(state.ollamaModels) { model in
                     ModelRow(model: model, source: .ollama, isActive: false, canStart: false, onStart: {},
-                             onReveal: { copyToClipboard(model.name) })
+                             onReveal: { copyToClipboard(model.name) },
+                             onOpen: { state.openLocal(model, source: .ollama) })
                 }
             }
         }
@@ -425,6 +436,7 @@ private struct ModelRow: View {
     var serverBusy = false   // one llama-server at a time
     let onStart: () -> Void
     let onReveal: () -> Void
+    var onOpen: () -> Void = {}
 
 
     var body: some View {
@@ -441,7 +453,7 @@ private struct ModelRow: View {
                 Image(systemName: "cloud").font(.footnote).foregroundStyle(.secondary)
             }
             if source != .hf && !model.isCloud {
-                Button(action: { openInClaudeCode(model, source: source) }) {
+                Button(action: { onOpen() }) {
                     Image(systemName: "terminal").font(.footnote)
                 }
                 .buttonStyle(.borderless)
@@ -460,7 +472,7 @@ private struct ModelRow: View {
         .onTapGesture(count: 1) { onReveal() }
         .contextMenu {
             if source != .hf && !model.isCloud {
-                Button("Open in Claude Code") { openInClaudeCode(model, source: source) }
+                Button("Open in Claude Code") { onOpen() }
             }
             if source == .ollama {
                 Button("Chat in \(TERMINAL_APP)") { runInTerminal("ollama run \(shellQuote(model.name))") }

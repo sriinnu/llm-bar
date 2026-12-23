@@ -10,24 +10,29 @@ struct ReadyTab: View {
         SectionBlock(badge: "badge-lcp", title: "On this Mac", trailing: memoryText) {
             if case .error(let why) = state.lcpState { EmptyRow(text: why) }
             if let why = state.speedError { EmptyRow(text: why) }
-            if list.local.isEmpty { EmptyRow(text: "No local models found") }
-            else { Rows(list.local) { LocalPickRow(pick: $0, state: state) } }
-            if state.ollamaAppState == .stopped {
-                HStack {
-                    Text("Ollama isn't running").font(.subheadline).foregroundStyle(.secondary)
-                    Spacer()
-                    Button("Start") { state.startOllama() }.controlSize(.small)
+            if !state.claudeInstalled {
+                StepRow(text: "Claude Code isn't installed", button: "How to install") { open("https://code.claude.com/docs") }
+            }
+            if list.local.isEmpty {
+                if state.ollamaIsInstalled {
+                    if state.ollamaAppState != .stopped { EmptyRow(text: "No local models yet. Try `ollama pull qwen3.5:9b`.") }
+                } else {
+                    StepRow(text: "Ollama is the easy way to get local models", button: "Get Ollama") { open("https://ollama.com/download") }
                 }
-                .padding(.horizontal, 16).padding(.vertical, 5)
+                StepRow(text: "Have .gguf files already?", button: "Choose folder") { AppWindows.showSettings(state: state, pane: .models) }
+            }
+            else { Rows(list.local) { LocalPickRow(pick: $0, state: state) } }
+            if state.ollamaIsInstalled, state.ollamaAppState == .stopped {
+                StepRow(text: "Ollama isn't running", button: "Start") { state.startOllama() }
             }
         }
-        SectionBlock(badge: "badge-cloud", title: "Cloud", trailing: state.laneProbedAt.map { "checked \(relativeAge($0))" } ?? "") {
-            if state.laneProbeAvailable {
+        SectionBlock(badge: "badge-cloud", title: "Cloud", trailing: checkedText) {
+            if state.laneProbeAvailable || !state.providers.isEmpty {
                 HStack {
                     Text("\(answered(list)) answered, \(list.cloud.count - answered(list)) with a working key")
                         .font(.subheadline).foregroundStyle(.secondary)
                     Spacer()
-                    if state.laneProbeRunning { ProgressView().controlSize(.mini) }
+                    if state.laneProbeRunning || !state.checkingProviders.isEmpty { ProgressView().controlSize(.mini) }
                     else {
                         Button("Check now") { state.refreshLanes() }.controlSize(.small)
                             .help("Sends one 8-token request per provider key")
@@ -35,8 +40,10 @@ struct ReadyTab: View {
                 }
                 .padding(.horizontal, 16).padding(.vertical, 4)
             }
-            if list.cloud.isEmpty { EmptyRow(text: "No cloud model has answered recently") }
-            else { Rows(list.cloud) { CloudPickRow(pick: $0) } }
+            if !list.cloud.isEmpty { Rows(list.cloud) { CloudPickRow(pick: $0) } }
+            else if !state.lanes.isEmpty { EmptyRow(text: "No cloud model has answered recently") }
+            StepRow(text: state.lanes.isEmpty ? "Use DeepSeek, Kimi, OpenRouter and others in Claude Code" : "Another provider?",
+                    button: "Add provider") { AppWindows.showSettings(state: state, pane: .lanes) }
         }
         if !list.notNow.isEmpty {
             Button(action: { showNotNow.toggle() }) {
@@ -62,11 +69,32 @@ struct ReadyTab: View {
         }
     }
 
+    private func open(_ url: String) { if let u = URL(string: url) { NSWorkspace.shared.open(u) } }
+
+    private var checkedText: String {
+        let iso = state.laneProbedAt ?? state.providerChecks.values.map(\.at).max().map { ISO8601DateFormatter().string(from: $0) }
+        return iso.map { "checked \(relativeAge($0))" } ?? ""
+    }
     private var memoryText: String {
         state.availableMemory > 0 ? "\(gigabytes(state.availableMemory)) free" : ""
     }
     private func answered(_ l: ReadyList) -> Int {
         l.cloud.filter { if case .answered = $0.proof { return true }; return false }.count
+    }
+}
+
+/// Something missing, and the one button that gets it.
+private struct StepRow: View {
+    let text: String
+    let button: String
+    let action: () -> Void
+    var body: some View {
+        HStack(spacing: 8) {
+            Text(text).font(.subheadline).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 6)
+            Button(button, action: action).controlSize(.small).fixedSize()
+        }
+        .padding(.horizontal, 16).padding(.vertical, 5)
     }
 }
 
@@ -106,9 +134,9 @@ private struct LocalPickRow: View {
                     .help(pick.fit == .loaded ? "Unload and free its memory" : "Cancel loading")
             }
             if !isShort {
-                Button(action: { openInClaudeCode(pick.model, source: pick.source) }) { Image(systemName: "terminal").font(.footnote) }
+                Button(action: { state.openLocal(pick.model, source: pick.source) }) { Image(systemName: "terminal").font(.footnote) }
                     .buttonStyle(.borderless)
-                    .disabled(testing || pick.fit == .loading)
+                    .disabled(testing || pick.fit == .loading || state.openWhenReady != nil)
                     .help("Open in Claude Code")
             }
         }
@@ -129,7 +157,7 @@ private struct LocalPickRow: View {
         let size = byteFormatter.string(fromByteCount: pick.model.sizeBytes)
         switch pick.fit {
         case .loaded: return "loaded · \(size) · \(where_)"
-        case .loading: return "loading… · \(size) · \(where_)"
+        case .loading: return (state.openWhenReady == pick.model.path ? "loading, then opens Claude Code ·" : "loading… ·") + " \(size) · \(where_)"
         case .fits: return "fits · \(size) · \(where_)"
         case .tight: return "tight fit · \(size) · \(where_)"
         case .short(let bytes): return "needs \(gigabytes(bytes)) more free memory · \(size)"
@@ -149,7 +177,7 @@ private struct CloudPickRow: View {
             }
             Spacer(minLength: 6)
             Text(proofText).font(.footnote).monospacedDigit().foregroundStyle(.secondary).fixedSize().help(proofHelp)
-            Button(action: { launchLane(pick.lane.name) }) { Image(systemName: "terminal").font(.footnote) }
+            Button(action: { launchLane(pick.lane) }) { Image(systemName: "terminal").font(.footnote) }
                 .buttonStyle(.borderless)
                 .help("Open in Claude Code")
         }

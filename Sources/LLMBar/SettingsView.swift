@@ -270,6 +270,76 @@ private struct ThemeTile: View {
 
 // MARK: - Cloud lanes
 
+/// Cloud providers for people without launchers in their shell config.
+private struct ProvidersSection: View {
+    @ObservedObject var state: AppState
+    @State private var draft: CloudProvider?
+    @State private var isNew = false
+    @State private var key = ""
+    @State private var problem = ""
+    @State private var removing: CloudProvider?
+
+    var body: some View {
+        Section {
+            ForEach(state.providers) { p in
+                LabeledContent {
+                    HStack(spacing: 8) {
+                        if state.checkingProviders.contains(p.id) { ProgressView().controlSize(.small) }
+                        else { Text(statusText(p)).foregroundStyle(.secondary) }
+                        Button("Edit") { edit(p, new: false) }
+                        Button("Remove") { removing = p }
+                    }
+                } label: {
+                    Text(p.name)
+                    Text(p.mainModel)
+                }
+                if let detail = state.providerChecks[p.id]?.detail { Text(detail).font(.footnote).foregroundStyle(.secondary).textSelection(.enabled) }
+            }
+            if draft == nil {
+                Menu("Add Provider") {
+                    ForEach(CloudProvider.presets, id: \.name) { preset in Button(preset.name) { edit(fresh(preset), new: true) } }
+                    Divider()
+                    Button("Other…") { edit(CloudProvider(name: "", baseURL: "https://", mainModel: "", fastModel: ""), new: true) }
+                }
+                .fixedSize()
+            } else {
+                TextField("Name", text: field(\.name))
+                TextField("Address", text: field(\.baseURL))
+                TextField("Model", text: field(\.mainModel))
+                TextField("Small model", text: field(\.fastModel))
+                SecureField("API key", text: $key, prompt: Text(isNew ? "Paste the key" : "Leave empty to keep the current one"))
+                HStack {
+                    if !problem.isEmpty { Text(problem).font(.footnote).foregroundStyle(.red) }
+                    Spacer()
+                    Button("Cancel") { close() }
+                    Button("Save and Check") { save() }.keyboardShortcut(.defaultAction)
+                }
+            }
+        } header: { Text("Your providers") } footer: {
+            Footnote(text: "Any service with an Anthropic-compatible address works. The key is kept in your login keychain. Checking sends one tiny request, when you save, when you press Check now, and at most once a day when you open LLM Bar. The first time you open a provider, macOS asks to let \u{201C}security\u{201D} read its key.")
+        }
+        .confirmationDialog("Remove \(removing?.name ?? "")?", isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }), presenting: removing) { p in
+            Button("Remove", role: .destructive) { state.removeProvider(p) }
+        } message: { _ in Text("This also deletes its key from your keychain.") }
+    }
+
+    private func fresh(_ p: CloudProvider) -> CloudProvider { var n = p; n.id = UUID().uuidString; return n }
+    private func field(_ k: WritableKeyPath<CloudProvider, String>) -> Binding<String> {
+        Binding(get: { draft?[keyPath: k] ?? "" }, set: { draft?[keyPath: k] = $0 })
+    }
+    private func edit(_ p: CloudProvider, new: Bool) { draft = p; isNew = new; key = ""; problem = "" }
+    private func close() { draft = nil; key = ""; problem = "" }
+    private func save() {
+        guard let d = draft else { return }
+        if let failure = state.saveProvider(d, key: key) { problem = failure } else { close() }
+    }
+    private func statusText(_ p: CloudProvider) -> String {
+        guard let c = state.providerChecks[p.id] else { return "not checked" }
+        if case .failed(let why) = laneProof(state.laneStatus[p.name], probedAt: c.at) { return why }
+        return String(format: "answered in %.1f s", Double(c.ms) / 1000)
+    }
+}
+
 private struct LanesPane: View {
     @ObservedObject var settings: AppSettings
     let state: AppState
@@ -277,6 +347,7 @@ private struct LanesPane: View {
 
     var body: some View {
         Form {
+            ProvidersSection(state: state)
             Section {
                 PathRow(settings: settings, label: "Lane list (Claude config)", key: AppSettings.claudeConfig)
                 PathRow(settings: settings, label: "Status cache", key: AppSettings.laneStatus)

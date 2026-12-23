@@ -10,7 +10,11 @@ import Foundation
 // pidfile, and port lcp itself uses, so `lcp --status`/`--stop` from a
 // terminal still recognizes a server started from the app, and vice versa.
 
-var LCP_SERVER_PATH: String { AppSettings.shared.string(AppSettings.lcpServer) }
+var LCP_SERVER_PATH: String {
+    let configured = AppSettings.shared.string(AppSettings.lcpServer)
+    let candidates = [configured, "/opt/homebrew/bin/llama-server", "/usr/local/bin/llama-server"]
+    return candidates.first(where: FileManager.default.isExecutableFile) ?? configured
+}
 let LCP_PORT = env("LLMBAR_LCP_PORT", default: "8776")
 let LCP_CTX_SIZE = env("LLMBAR_LCP_CTX_SIZE", default: "32768")
 let LCP_GPU_LAYERS = env("LLMBAR_LCP_GPU_LAYERS", default: "99")
@@ -54,7 +58,7 @@ private let MEMORY_SAFETY_FACTOR = 1.15
 func memoryNeeded(_ modelBytes: Int64) -> Int64 { Int64(Double(modelBytes) * MEMORY_SAFETY_FACTOR) }
 
 /// `modelBytes` is the whole model: for a split GGUF, all shards, not just the one at `modelPath`.
-func startLcpServer(modelPath: String, modelBytes: Int64) -> LcpStartResult {
+func startLcpServer(modelPath: String, modelBytes: Int64, contextSize: String = LCP_CTX_SIZE) -> LcpStartResult {
     if lcpServerRunning() { return .alreadyRunning }
 
     guard FileManager.default.isExecutableFile(atPath: LCP_SERVER_PATH) else {
@@ -81,7 +85,7 @@ func startLcpServer(modelPath: String, modelBytes: Int64) -> LcpStartResult {
     process.arguments = [
         "--model", modelPath,
         "--port", LCP_PORT,
-        "--ctx-size", LCP_CTX_SIZE,
+        "--ctx-size", contextSize,
         "--n-gpu-layers", LCP_GPU_LAYERS,
         "--threads", "\(threads)",
         "--batch-size", LCP_BATCH_SIZE,
@@ -124,6 +128,10 @@ func stopLcpServer() {
 
 let OLLAMA_BUNDLE_ID = "com.electron.ollama"
 
+func ollamaInstalled() -> Bool {
+    NSWorkspace.shared.urlForApplication(withBundleIdentifier: OLLAMA_BUNDLE_ID) != nil
+}
+
 func ollamaAppRunning() -> Bool {
     NSWorkspace.shared.runningApplications.contains { $0.bundleIdentifier == OLLAMA_BUNDLE_ID }
 }
@@ -137,4 +145,12 @@ func stopOllamaApp() {
     for app in NSWorkspace.shared.runningApplications where app.bundleIdentifier == OLLAMA_BUNDLE_ID {
         app.terminate()
     }
+}
+
+/// Stops llama-server and waits until it has really gone, so its port and memory are free again.
+func stopLcpServerAndWait(timeout: TimeInterval = 15) {
+    guard let pid = lcpServerPid() else { return }
+    stopLcpServer()
+    let deadline = Date().addingTimeInterval(timeout)
+    while isProcessAlive(pid), Date() < deadline { usleep(100_000) }
 }

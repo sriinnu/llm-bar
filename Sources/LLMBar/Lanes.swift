@@ -25,6 +25,8 @@ struct LaneEntry: Identifiable, Hashable {
     let name: String
     let description: String
     let group: String
+    /// Set when the lane was added in Settings instead of read from the shell config.
+    var provider: CloudProvider? = nil
 }
 
 struct LaneStatus: Decodable, Equatable {
@@ -97,13 +99,18 @@ func loadLaneStatus(path: String? = nil) -> LaneStatusDoc? {
 /// Opens a new terminal window running the lane inside an interactive zsh (so
 /// ~/.zshrc sources the config and the keychain loader runs). Ghostty by default;
 /// anything else falls back to Terminal.app via AppleScript.
-func launchLane(_ lane: String) {
-    runInTerminal(lane)
+func launchLane(_ lane: LaneEntry) {
+    if let p = lane.provider { openClaudeCode(p) } else { runInTerminal(lane.name) }
 }
 
 /// Runs a shell command in a new terminal window inside an interactive zsh, so functions from
 /// ~/.zshrc (lcp, lanes) resolve, then leaves the shell open.
-func runInTerminal(_ shellCommand: String) {
+func runInTerminal(_ shellCommand: String) { terminalRunner(shellCommand) }
+
+/// Replaced in tests, so they never open a window.
+var terminalRunner: (String) -> Void = openTerminalWindow
+
+private func openTerminalWindow(_ shellCommand: String) {
     let command = "\(shellCommand); exec zsh -i"
     if TERMINAL_APP.lowercased() == "ghostty",
        NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.mitchellh.ghostty") != nil {

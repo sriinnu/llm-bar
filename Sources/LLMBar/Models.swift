@@ -22,7 +22,7 @@ let byteFormatter: ByteCountFormatter = {
 }()
 
 struct ModelEntry: Identifiable, Equatable {
-    var id: String { name }
+    var id: String { path ?? name }
     let name: String
     let sizeBytes: Int64
     let path: String?      // for "reveal in Finder" / server start target
@@ -82,9 +82,9 @@ func groupGgufs(_ files: [String]) -> (singles: [String], shards: [String: [Stri
     return (singles, shards)
 }
 
-func fetchLcpModels() -> [ModelEntry] {
+func fetchLcpModels(discovered: () -> [ModelEntry] = DiscoveredGgufs.shared.models) -> [ModelEntry] {
     let dir = LCP_MODELS_DIR   // once: resolving it can read the shell config
-    guard let files = try? FileManager.default.contentsOfDirectory(atPath: dir) else { return [] }
+    let files = (try? FileManager.default.contentsOfDirectory(atPath: dir)) ?? []
     // Follow symlinks: a linked model costs its real size in memory, not the link's few bytes.
     func size(_ f: String) -> Int64 { fileSize(((dir + "/" + f) as NSString).resolvingSymlinksInPath) }
 
@@ -98,7 +98,66 @@ func fetchLcpModels() -> [ModelEntry] {
             isCloud: false
         ))
     }
+    // The configured folder wins when the same file is also found elsewhere.
+    var seen = Set(entries.compactMap { $0.path.map { ($0 as NSString).resolvingSymlinksInPath } })
+    var names = Set(entries.map { "\($0.name)|\($0.sizeBytes)" })
+    for m in discovered() {
+        guard let p = m.path, seen.insert((p as NSString).resolvingSymlinksInPath).inserted,
+              names.insert("\(m.name)|\(m.sizeBytes)").inserted else { continue }
+        entries.append(m)
+    }
     return entries.sorted { $0.name < $1.name }
+}
+
+/// Folders other tools download GGUF models into.
+var GGUF_ROOTS: [String] {
+    let home = NSHomeDirectory()
+    return [home + "/.lmstudio/models", home + "/.cache/lm-studio/models", home + "/Library/Caches/llama.cpp", home + "/Models", HF_CACHE_DIR]
+}
+
+/// Every startable GGUF below `root`. Files under 100 MB are vocab or test files, not models.
+func findGgufs(under root: String) -> [ModelEntry] {
+    guard let walk = FileManager.default.enumerator(atPath: root) else { return [] }
+    var byDir: [String: [String]] = [:]
+    for case let f as String in walk {
+        if walk.level > 6 { walk.skipDescendants(); continue }
+        if f.hasSuffix(".gguf") { byDir[(f as NSString).deletingLastPathComponent, default: []].append((f as NSString).lastPathComponent) }
+    }
+    var out: [ModelEntry] = []
+    for (sub, files) in byDir {
+        let dir = sub.isEmpty ? root : root + "/" + sub
+        func size(_ f: String) -> Int64 { fileSize(((dir + "/" + f) as NSString).resolvingSymlinksInPath) }
+        let (singles, shards) = groupGgufs(files)
+        out += singles.map { ModelEntry(name: $0, sizeBytes: size($0), path: dir + "/" + $0, isCloud: false) }
+        for (key, parts) in shards where Int(key.split(separator: "|").last ?? "") == parts.count {   // a partial download can't start
+            out.append(ModelEntry(name: "\(key.split(separator: "|")[0]).gguf (\(parts.count) shards)",
+                                  sizeBytes: parts.reduce(Int64(0)) { $0 + size($1) }, path: dir + "/" + parts[0], isCloud: false))
+        }
+    }
+    return out.filter { $0.sizeBytes > 100_000_000 }
+}
+
+/// Walking those folders on every 1.5 s tick is waste, so the result is kept for a minute.
+final class DiscoveredGgufs {
+    static let shared = DiscoveredGgufs()
+    private var cached: (at: Date, models: [ModelEntry])?
+    private let lock = NSLock()
+    func models() -> [ModelEntry] {
+        lock.lock(); defer { lock.unlock() }
+        if let c = cached, Date().timeIntervalSince(c.at) < 60 { return c.models }
+        let m = GGUF_ROOTS.flatMap(findGgufs)
+        cached = (Date(), m)
+        return m
+    }
+    func clear() { lock.lock(); cached = nil; lock.unlock() }
+}
+
+/// True when the `lcp` shell launcher exists and can see this model. Everyone else gets the
+/// built-in way: start llama-server here, then open Claude Code on it.
+func opensWithLcp(_ m: ModelEntry) -> Bool {
+    guard let p = m.path, (p as NSString).deletingLastPathComponent == LCP_MODELS_DIR,
+          let config = try? String(contentsOfFile: CLAUDE_CONFIG_PATH, encoding: .utf8) else { return false }
+    return config.hasPrefix("lcp()") || config.contains("\nlcp()")
 }
 
 // MARK: - Ollama
