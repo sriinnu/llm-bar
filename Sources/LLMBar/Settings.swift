@@ -184,7 +184,7 @@ enum AppWindows {
         ])
     }
 
-    static func showSettings(state: AppState) {
+    static func showSettings(state: AppState, pane: SettingsPane? = nil) {
         if settingsWindow == nil {
             // A sidebar settings window (System Settings style): full-size content under a unified
             // toolbar so the sidebar gets its translucent material.
@@ -199,6 +199,9 @@ enum AppWindows {
             w.contentView = NSHostingView(rootView: SettingsView(settings: AppSettings.shared, state: state))
             w.center()
             settingsWindow = w
+        }
+        if let pane {
+            settingsWindow?.contentView = NSHostingView(rootView: SettingsView(settings: AppSettings.shared, state: state, initialPane: pane))
         }
         NSApp.activate(ignoringOtherApps: true)
         settingsWindow?.makeKeyAndOrderFront(nil)

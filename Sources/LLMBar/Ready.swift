@@ -95,6 +95,7 @@ struct ReadyInput {
     var lanes: [LaneEntry] = []
     var laneStatus: [String: LaneStatus] = [:]
     var probedAt: Date?
+    var checkedAt: [String: Date] = [:]     // per lane, for providers checked on their own
     var now = Date()
 }
 
@@ -126,7 +127,7 @@ func buildReady(_ i: ReadyInput) -> ReadyList {
 
     for lane in i.lanes {
         let s = i.laneStatus[lane.name]
-        let proof = laneProof(s, probedAt: i.probedAt, now: i.now)
+        let proof = laneProof(s, probedAt: lane.provider == nil ? i.probedAt : i.checkedAt[lane.name], now: i.now)
         switch proof {
         case .answered: out.cloud.append(CloudPick(lane: lane, proof: proof, testedModel: s?.model))
         case .keyWorks: out.cloud.append(CloudPick(lane: lane, proof: proof, testedModel: nil))

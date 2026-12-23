@@ -34,6 +34,9 @@ Requires macOS 14 or later.
 
 ## The four tabs
 
+Ready and Models are always there. Lanes appears once there is a cloud lane, and Worktrees once its agent
+skill is installed.
+
 Open the popover and switch with the segmented control or **⌘1** to **⌘4**.
 
 ### Ready
@@ -48,9 +51,17 @@ that were checked, not assumed.
 
 The terminal button opens Claude Code on that model. The stop button unloads a local one.
 
+### Starting from nothing
+
+You need [Claude Code](https://code.claude.com/docs) and one of these:
+
+- **A cloud provider**: Settings → Cloud Lanes → Add Provider. Pick DeepSeek, Kimi Code, OpenRouter, Vercel AI Gateway or Z.ai, or enter any Anthropic-compatible address, then paste your key. The key is kept in your login keychain and never written to a file. The first launch asks to let `security` read it.
+- **Ollama**: install it and pull a model that supports tool calling.
+- **GGUF files** and `llama-server` (`brew install llama.cpp`). LLM Bar looks in your models folder, `~/Models`, LM Studio's folders, and the llama.cpp and Hugging Face caches. Opening one starts the server with a 64k context, then Claude Code.
+
 ### Lanes
 
-Every Claude Code provider launcher in your `~/.claude_config.zsh` (DeepSeek, Kimi, Qwen, GLM,
+Providers you added in Settings, and every Claude Code provider launcher in your `~/.claude_config.zsh` (DeepSeek, Kimi, Qwen, GLM,
 SiliconFlow, OpenRouter, …). Each lane shows a health dot (green ok · yellow rate-limited ·
 red auth / balance / down · orange no key · grey not probed), its description, the last probe's
 latency and, with [kosha](https://github.com/sriinnu/kosha-discovery) installed, the model's price
@@ -63,7 +74,7 @@ too).
 - **Ollama**: models from the local API, cloud-proxied ones marked; start or quit Ollama.app from the row.
 - **Hugging Face**: repos in your cache, sized on disk.
 
-The terminal button opens a model in **Claude Code**: llama.cpp models through `lcp <model>`, Ollama
+The terminal button opens a model in **Claude Code**: llama.cpp models through `lcp <model>` when you have that launcher and directly otherwise, Ollama
 models through `ollama launch claude --model <name>`. Right-click for **Copy Path**, **Copy Name**,
 **Reveal in Finder** and, for Ollama, **Chat in Terminal**. Names that don't fit show in full in a
 tooltip.

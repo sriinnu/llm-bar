@@ -45,7 +45,7 @@ final class LocalServerTests: XCTestCase {
         }
         fm.createFile(atPath: dir + "/real.bin", contents: Data(count: 5000))
         try fm.createSymbolicLink(atPath: dir + "/linked.gguf", withDestinationPath: dir + "/real.bin")
-        let models = fetchLcpModels()
+        let models = fetchLcpModels(discovered: { [] })
         XCTAssertEqual(models.map(\.sizeBytes), [600, 5000])
         XCTAssertEqual(models.first?.path, dir + "/big-00001-of-00003.gguf")
     }

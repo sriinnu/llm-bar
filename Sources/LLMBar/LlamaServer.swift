@@ -106,6 +106,14 @@ func modelArgument(_ argv: [String]) -> String? {
     return nil
 }
 
+/// The context the running server was started with, so Claude Code compacts before it overflows.
+func llamaContextSize() -> Int? {
+    guard let pid = lcpServerPid() else { return nil }
+    let argv = processArguments(pid)
+    for (i, a) in argv.enumerated() where (a == "--ctx-size" || a == "-c") && i + 1 < argv.count { return Int(argv[i + 1]) }
+    return nil
+}
+
 /// The first error in a server log, without its timestamp and source prefix. The first one is the
 /// cause; the lines after it only repeat that loading failed.
 func firstErrorLine(_ log: String) -> String? {

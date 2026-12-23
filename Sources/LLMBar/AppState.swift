@@ -38,7 +38,8 @@ final class AppState: ObservableObject {
             ollamaModels: ollamaModels, ollamaLoaded: ollamaLoaded, ollamaCapabilities: ollamaCapabilities,
             available: availableMemory, speeds: speeds,
             lanes: lanes.filter { AppSettings.shared.shows(group: $0.group) }, laneStatus: laneStatus,
-            probedAt: laneProbedAt.flatMap { ISO8601DateFormatter().date(from: $0) }))
+            probedAt: laneProbedAt.flatMap { ISO8601DateFormatter().date(from: $0) },
+            checkedAt: Dictionary(providers.compactMap { p in providerChecks[p.id].map { (p.name, $0.at) } }, uniquingKeysWith: { a, _ in a })))
     }
 
     /// Bumped by every start and stop, so a probe that began before the action can't overwrite it.
@@ -46,6 +47,19 @@ final class AppState: ObservableObject {
     /// True from the click until llama-server is spawned; there is no pid to probe yet.
     private var lcpLaunching = false
     private var inFlight: Set<String> = []
+
+    /// Providers added in Settings; they join `lanes` and `laneStatus` next to the shell config's.
+    @Published private(set) var providers: [CloudProvider] = ProviderStore.load()
+    @Published private(set) var providerChecks: [String: ProviderCheck] = ProviderStore.loadChecks()
+    @Published private(set) var checkingProviders: Set<String> = []
+
+    // What this Mac has. Optimistic until looked at, so nothing flashes a warning on open.
+    @Published var claudeInstalled = true
+    @Published var ollamaIsInstalled = true
+    @Published var worktreesAvailable = FileManager.default.isReadableFile(atPath: WTR_SCRIPT)
+    /// A local model to open in Claude Code as soon as llama-server is ready.
+    @Published private(set) var openWhenReady: String? = nil
+    private var openTimer: Timer?
 
     @Published var lanes: [LaneEntry] = []
     @Published var laneStatus: [String: LaneStatus] = [:]
@@ -83,18 +97,19 @@ final class AppState: ObservableObject {
         }
         offMain("hf", fetchHfCacheModels) { [weak self] in self?.set(\.hfModels, $0) }
         offMain("lanes", { (parseLanes(), loadLaneStatus()) }) { [weak self] lanes, doc in
-            guard let self else { return }
-            self.set(\.lanes, lanes)
-            if let doc {
-                self.set(\.laneStatus, doc.lanes)
-                self.set(\.laneProbedAt, doc.probed_at)
-            }
+            self?.applyLanes(lanes, doc)
+        }
+        offMain("installed", { (claudeCodeInstalled(), ollamaInstalled(), FileManager.default.isReadableFile(atPath: WTR_SCRIPT)) }) { [weak self] claude, ollama, worktrees in
+            self?.set(\.claudeInstalled, claude)
+            self?.set(\.ollamaIsInstalled, ollama)
+            self?.set(\.worktreesAvailable, worktrees)
         }
     }
 
     /// The Refresh button: also re-measures cached sizes and clears an old llama-server error.
     func refreshNow() {
         DirectorySizeCache.shared.clear()
+        DiscoveredGgufs.shared.clear()
         if case .error = lcpState { lcpState = .stopped }
         refresh()
     }
@@ -200,11 +215,112 @@ final class AppState: ObservableObject {
 
     /// Cheap: re-read the lane status cache only (used by the menu-bar badge timer).
     func reloadLaneStatus() {
-        if lanes.isEmpty { lanes = parseLanes() }
-        if let doc = loadLaneStatus() {
-            laneStatus = doc.lanes
-            laneProbedAt = doc.probed_at
+        applyLanes(shellLanes.isEmpty ? parseLanes() : shellLanes, loadLaneStatus())
+    }
+
+    private var shellLanes: [LaneEntry] { lanes.filter { $0.provider == nil } }
+
+    /// Shell-config lanes and Settings providers as one list. Without a status file the old shell
+    /// statuses stay, as before.
+    private func applyLanes(_ shell: [LaneEntry], _ doc: LaneStatusDoc?) {
+        set(\.lanes, shell + providers.map(\.laneEntry))
+        var status = doc?.lanes ?? laneStatus
+        for p in providers {
+            status[p.name] = providerChecks[p.id].map {
+                LaneStatus(id: p.name, status: $0.status, http: $0.http, ms: $0.ms, model: p.mainModel,
+                           detail: $0.detail, shared_with: nil, kosha_provider: nil)
+            }
         }
+        set(\.laneStatus, status)
+        if let doc { set(\.laneProbedAt, doc.probed_at) }
+    }
+
+    // MARK: providers
+
+    /// Saves a new or edited provider, stores its key and checks it. An empty key keeps the stored
+    /// one. Returns what went wrong, nil when saved.
+    func saveProvider(_ draft: CloudProvider, key rawKey: String) -> String? {
+        let p = draft.cleaned
+        if let problem = p.problem(takenNames: lanes.filter { $0.provider?.id != p.id }.map(\.name)) { return problem }
+        let key = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        if key.rangeOfCharacter(from: .whitespacesAndNewlines) != nil { return "The key contains spaces or line breaks." }
+        let old = providers.first { $0.id == p.id }
+        // The stored key belongs to the address it was entered for; a new address needs it again.
+        if key.isEmpty, old == nil || old?.baseURL != p.baseURL { return "Paste the API key." }
+        if !key.isEmpty, let failure = ProviderKey.save(key, id: p.id, label: p.name) { return failure }
+        if let old { laneStatus[old.name] = nil }
+        if let i = providers.firstIndex(where: { $0.id == p.id }) { providers[i] = p } else { providers.append(p) }
+        providerChecks[p.id] = nil
+        persistProviders()
+        checkProviders([p])
+        return nil
+    }
+
+    func removeProvider(_ p: CloudProvider) {
+        ProviderKey.delete(p.id)
+        providers.removeAll { $0.id == p.id }
+        providerChecks[p.id] = nil
+        laneStatus[p.name] = nil
+        persistProviders()
+    }
+
+    private func persistProviders() {
+        ProviderStore.save(providers)
+        ProviderStore.saveChecks(providerChecks)
+        reloadLaneStatus()
+    }
+
+    func checkProviders(_ list: [CloudProvider]) {
+        for p in list where checkingProviders.insert(p.id).inserted {
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                let result = checkProvider(p, key: ProviderKey.read(p.id))
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.checkingProviders.remove(p.id)
+                    guard self.providers.contains(p) else { return }   // edited or removed meanwhile
+                    self.providerChecks[p.id] = result
+                    self.persistProviders()
+                    self.onLaneStatusChanged?()
+                }
+            }
+        }
+    }
+
+    // MARK: open a local model
+
+    func openLocal(_ m: ModelEntry, source: ModelSource) {
+        guard source == .lcp, !opensWithLcp(m) else { return openInClaudeCode(m, source: source) }
+        guard let path = m.path, openWhenReady == nil else { return }
+        if lcpState == .running, lcpActiveModelPath == path { return launchOnLlamaServer(m) }
+        openWhenReady = path
+        startLcp(m, replacing: true, contextSize: "65536")   // Claude Code's own prompt already takes about 12k
+        // The popover usually closes now and its polling stops, so watch the start from here.
+        openTimer?.invalidate()
+        openTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.continueOpening(m) }
+        }
+    }
+
+    private func continueOpening(_ m: ModelEntry) {
+        switch lcpState {
+        case .running where lcpActiveModelPath == m.path && !lcpLaunching:
+            endOpening()
+            launchOnLlamaServer(m)
+        case .error, .stopped: if !lcpLaunching { endOpening() }
+        default: refreshLcp()
+        }
+    }
+
+    private func endOpening() {
+        openTimer?.invalidate()
+        openTimer = nil
+        openWhenReady = nil
+    }
+
+    private func launchOnLlamaServer(_ m: ModelEntry) {
+        let name = m.name.replacingOccurrences(of: ".gguf", with: "")
+        openClaudeCode(script: claudeLaunchScript(baseURL: "http://127.0.0.1:\(LCP_PORT)", mainModel: name, fastModel: name,
+                                                  keychainID: nil, contextTokens: llamaContextSize()), name: "local")
     }
 
     /// Lanes (among the shown groups) whose status needs a human: auth, balance, down, error.
@@ -217,14 +333,13 @@ final class AppState: ObservableObject {
     /// Re-probes every lane (5–10 s, network) and reloads the cache.
     func refreshLanes() {
         guard !laneProbeRunning else { return }
+        checkProviders(providers)
+        guard laneProbeAvailable else { return }
         laneProbeRunning = true
         runLaneProbe { [weak self] _ in
             guard let self else { return }
             self.laneProbeRunning = false
-            if let doc = loadLaneStatus() {
-                self.laneStatus = doc.lanes
-                self.laneProbedAt = doc.probed_at
-            }
+            self.reloadLaneStatus()
             self.onLaneStatusChanged?()
         }
     }
@@ -237,6 +352,8 @@ final class AppState: ObservableObject {
     /// the user having to close and reopen the popover.
     func startPolling() {
         refresh()
+        // A provider's last answer goes stale; look again at most once a day, when the popover opens.
+        checkProviders(providers.filter { p in providerChecks[p.id].map { Date().timeIntervalSince($0.at) > 86_400 } ?? true })
         pollTimer?.invalidate()
         pollTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.refresh() }
@@ -309,7 +426,7 @@ final class AppState: ObservableObject {
                            size_bytes: d.size_bytes, build_bytes: d.build_bytes)
     }
 
-    func startLcp(_ model: ModelEntry) {
+    func startLcp(_ model: ModelEntry, replacing: Bool = false, contextSize: String = LCP_CTX_SIZE) {
         guard let path = model.path, !lcpLaunching else { return }
         lcpEpoch += 1
         lcpLaunching = true
@@ -317,7 +434,8 @@ final class AppState: ObservableObject {
         lcpActiveModelPath = path
         let bytes = model.sizeBytes
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let result = startLcpServer(modelPath: path, modelBytes: bytes)
+            if replacing { stopLcpServerAndWait() }
+            let result = startLcpServer(modelPath: path, modelBytes: bytes, contextSize: contextSize)
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.lcpLaunching = false
