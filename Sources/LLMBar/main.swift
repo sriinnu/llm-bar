@@ -163,6 +163,13 @@ MainActor.assumeIsolated {
         RunLoop.current.run(until: Date().addingTimeInterval(3))
         exit(snapshotModels(state: state, output: argv[i + 1], dark: argv.contains("dark")))
     }
+    if let i = argv.firstIndex(of: "--snapshot-ready"), argv.count > i + 1 {
+        _ = NSApplication.shared
+        let state = AppState()
+        state.refresh()
+        RunLoop.current.run(until: Date().addingTimeInterval(3))
+        exit(snapshotModels(state: state, output: argv[i + 1], dark: argv.contains("dark"), tab: .ready))
+    }
     let app = NSApplication.shared
     let delegate = AppDelegate()
     app.delegate = delegate

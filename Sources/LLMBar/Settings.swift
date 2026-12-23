@@ -70,7 +70,7 @@ final class AppSettings: ObservableObject {
     var tinted: Bool  { get { d.object(forKey: "tinted")  as? Bool ?? false } set { objectWillChange.send(); d.set(newValue, forKey: "tinted") } }
     // Look + navigation.
     var theme: ThemeID { get { ThemeID(rawValue: d.string(forKey: "theme") ?? "") ?? .native } set { objectWillChange.send(); d.set(newValue.rawValue, forKey: "theme") } }
-    var lastTab: String { get { d.string(forKey: "lastTab") ?? "worktrees" } set { objectWillChange.send(); d.set(newValue, forKey: "lastTab") } }
+    var lastTab: String { get { d.string(forKey: "openTab") ?? "ready" } set { objectWillChange.send(); d.set(newValue, forKey: "openTab") } }
     /// Show Jev's advisory suggestion on worktrees (when the skill has recorded one).
     var showAdvice: Bool { get { d.object(forKey: "showAdvice") as? Bool ?? true } set { objectWillChange.send(); d.set(newValue, forKey: "showAdvice") } }
     /// How worktree lists group: "project", "agent" or "none".
@@ -96,7 +96,7 @@ final class AppSettings: ObservableObject {
         for k in ["lcpDir","lcpServer","lcpPidfile","hfCache","ollamaHost","claudeConfig","laneStatus","laneProbe","koshaRegistry","terminal",
                   "showPaid","showCheap","showFree","showPricing","probeHour","compact","tinted",
                   "wtrScript","wtrScanRoots","showWorktrees","worktreeRefreshMinutes","worktreeBadge",
-                  "theme","lastTab","worktreeView","worktreeGroup","showAdvice"] {
+                  "theme","openTab","worktreeView","worktreeGroup","showAdvice"] {
             d.removeObject(forKey: k)
         }
     }

@@ -21,16 +21,16 @@ struct ContentView: View {
     let updaterController: SPUStandardUpdaterController
     var onQuit: () -> Void
 
-    enum Tab: String, CaseIterable { case lanes, models, worktrees }
+    enum Tab: String, CaseIterable { case ready, lanes, models, worktrees }
     /// Snapshot only: show this tab without touching the saved one.
     var forcedTab: Tab? = nil
 
     private var tab: Tab {
         if let forcedTab { return forcedTab }
-        let t = Tab(rawValue: settings.lastTab) ?? .worktrees
+        let t = Tab(rawValue: settings.lastTab) ?? .ready
         return (t == .worktrees && !settings.showWorktrees) ? .lanes : t
     }
-    private var tabs: [Tab] { settings.showWorktrees ? Tab.allCases : [.lanes, .models] }
+    private var tabs: [Tab] { settings.showWorktrees ? Tab.allCases : [.ready, .lanes, .models] }
 
     var body: some View {
         let theme = Theme.of(settings.theme)
@@ -46,6 +46,7 @@ struct ContentView: View {
                         lcpSection
                         ollamaSection
                         hfSection
+                    case .ready: ReadyTab(state: state)
                     case .worktrees: WorktreesTab(state: state)
                     }
                 }
@@ -425,8 +426,6 @@ private struct ModelRow: View {
     let onStart: () -> Void
     let onReveal: () -> Void
 
-    /// `lcp` takes a name hint: the GGUF file name without extension.
-    private var lcpHint: String { ((model.path ?? model.name) as NSString).lastPathComponent.replacingOccurrences(of: ".gguf", with: "") }
 
     var body: some View {
         HStack(spacing: 8) {
@@ -442,7 +441,7 @@ private struct ModelRow: View {
                 Image(systemName: "cloud").font(.footnote).foregroundStyle(.secondary)
             }
             if source != .hf && !model.isCloud {
-                Button(action: openInClaudeCode) {
+                Button(action: { openInClaudeCode(model, source: source) }) {
                     Image(systemName: "terminal").font(.footnote)
                 }
                 .buttonStyle(.borderless)
@@ -461,7 +460,7 @@ private struct ModelRow: View {
         .onTapGesture(count: 1) { onReveal() }
         .contextMenu {
             if source != .hf && !model.isCloud {
-                Button("Open in Claude Code") { openInClaudeCode() }
+                Button("Open in Claude Code") { openInClaudeCode(model, source: source) }
             }
             if source == .ollama {
                 Button("Chat in \(TERMINAL_APP)") { runInTerminal("ollama run \(shellQuote(model.name))") }
@@ -475,12 +474,17 @@ private struct ModelRow: View {
         }
     }
 
-    private func openInClaudeCode() {
-        switch source {
-        case .lcp: runInTerminal("lcp \(shellQuote(lcpHint))")
-        case .ollama: runInTerminal("ollama launch claude --model \(shellQuote(model.name))")
-        case .hf: break
-        }
+}
+
+/// Opens Claude Code on a local model in a new terminal window.
+func openInClaudeCode(_ model: ModelEntry, source: ModelSource) {
+    switch source {
+    case .lcp:
+        // `lcp` takes a name hint: the GGUF file name without its extension.
+        let hint = ((model.path ?? model.name) as NSString).lastPathComponent.replacingOccurrences(of: ".gguf", with: "")
+        runInTerminal("lcp \(shellQuote(hint))")
+    case .ollama: runInTerminal("ollama launch claude --model \(shellQuote(model.name))")
+    case .hf: break
     }
 }
 
@@ -584,6 +588,7 @@ struct TabBar: View {
 
     private func title(_ t: ContentView.Tab) -> String {
         switch t {
+        case .ready: return "Ready"
         case .lanes: return "Lanes"
         case .models: return "Models"
         case .worktrees: return "Worktrees"
@@ -689,10 +694,10 @@ struct FooterIcon: View {
 
 /// Dev aid: `LLMBar --snapshot-models out.png [dark]` renders the Models tab from live data and exits.
 @MainActor
-func snapshotModels(state: AppState, output: String, dark: Bool) -> Int32 {
+func snapshotModels(state: AppState, output: String, dark: Bool, tab: ContentView.Tab = .models) -> Int32 {
     let updater = SPUStandardUpdaterController(startingUpdater: false, updaterDelegate: nil, userDriverDelegate: nil)
     var view = ContentView(state: state, updaterController: updater, onQuit: {})
-    view.forcedTab = .models
+    view.forcedTab = tab
     let host = NSHostingView(rootView: view.environment(\.colorScheme, dark ? .dark : .light))
     host.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
     host.frame = NSRect(x: 0, y: 0, width: 380, height: 640)

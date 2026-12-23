@@ -51,6 +51,7 @@ func availableMemoryBytes() -> Int64 {
 // loaded (quantized weights dominate), but context/KV cache adds overhead
 // on top — 1.15x is a conservative pad, not a precise model.
 private let MEMORY_SAFETY_FACTOR = 1.15
+func memoryNeeded(_ modelBytes: Int64) -> Int64 { Int64(Double(modelBytes) * MEMORY_SAFETY_FACTOR) }
 
 /// `modelBytes` is the whole model: for a split GGUF, all shards, not just the one at `modelPath`.
 func startLcpServer(modelPath: String, modelBytes: Int64) -> LcpStartResult {
@@ -61,7 +62,7 @@ func startLcpServer(modelPath: String, modelBytes: Int64) -> LcpStartResult {
     }
 
     let available = availableMemoryBytes()
-    let needed = Int64(Double(modelBytes) * MEMORY_SAFETY_FACTOR)
+    let needed = memoryNeeded(modelBytes)
     if modelBytes > 0 && available > 0 && available < needed {
         return .insufficientMemory(
             availableGB: Double(available) / 1e9,
